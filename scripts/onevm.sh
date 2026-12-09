@@ -71,11 +71,9 @@ image_mirror_candidates_for_url() {
             _mirror_release=${_mirror_origin#*/releases/download/}
             _mirror_tag=${_mirror_release%%/*}
             _mirror_asset=${_mirror_release#*/}
-            _mirror_path=$(image_mirror_path_for_release "$_mirror_repo" "$_mirror_tag" "$_mirror_asset") || {
-                printf '%s\n' "$_mirror_url"
-                return 0
-            }
-            image_mirror_url "$_mirror_path"
+            if _mirror_path=$(image_mirror_path_for_release "$_mirror_repo" "$_mirror_tag" "$_mirror_asset"); then
+                image_mirror_url "$_mirror_path"
+            fi
             printf '%s\n' "$_mirror_url"
             _mirror_canonical="https://github.com/oneclickvirt/${_mirror_origin}"
             [ "$_mirror_canonical" = "$_mirror_url" ] || printf '%s\n' "$_mirror_canonical"
@@ -95,6 +93,11 @@ image_mirror_candidates_for_url() {
             ;;
         *)
             printf '%s\n' "$_mirror_url"
+            if [ -n "${cdn_success_url:-}" ]; then
+                case "$_mirror_url" in
+                    "$cdn_success_url"https://*) printf '%s\n' "${_mirror_url#"$cdn_success_url"}" ;;
+                esac
+            fi
             ;;
     esac
 }
@@ -113,36 +116,83 @@ EOF_CANDIDATES
 )
 
 image_mirror_download_url() (
-    image_mirror_download_candidates "$1" <<EOF_CANDIDATES
-$(image_mirror_candidates_for_url "$2")
+    _mirror_output=$1
+    _mirror_url=$2
+    shift 2
+    image_mirror_download_candidates "$_mirror_output" "$@" <<EOF_CANDIDATES
+$(image_mirror_candidates_for_url "$_mirror_url")
 EOF_CANDIDATES
 )
 
 # A subshell owns its temporary-file trap, leaving the caller's traps intact.
 image_mirror_download_candidates() (
     _mirror_output=$1
-    _mirror_tmp=$(mktemp "${_mirror_output}.dufs.XXXXXX") || return 1
-    trap 'rm -f -- "$_mirror_tmp"' 0
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    _mirror_attempts=${2:-4}
+    _mirror_delay=1
+    shift "$#"
     _mirror_seen='|'
     while IFS= read -r _mirror_candidate; do
         [ -n "$_mirror_candidate" ] || continue
         case "$_mirror_seen" in *"|$_mirror_candidate|"*) continue ;; esac
         _mirror_seen="$_mirror_seen$_mirror_candidate|"
-        printf '[image-mirror] trying %s\n' "$_mirror_candidate" >&2
-        # A failed primary must yield promptly to the historical sources.
-        case "$_mirror_candidate" in
-            "${DUFS_MIRROR_BASE%/}/"*)
-                set -- --retry 0 --connect-timeout "${DUFS_MIRROR_CONNECT_TIMEOUT:-5}" \
-                    --speed-time "${DUFS_MIRROR_IDLE_TIMEOUT:-30}" --speed-limit 1024 ;;
-            *) set -- --retry 3 --retry-all-errors --connect-timeout 20 ;;
-        esac
-        if curl -fL "$@" --max-time "${DUFS_DOWNLOAD_MAX_TIME:-86400}" -o "$_mirror_tmp" "$_mirror_candidate" && [ -s "$_mirror_tmp" ]; then
-            mv -f "$_mirror_tmp" "$_mirror_output"
-            return 0
+        set -- "$@" "$_mirror_candidate"
+    done
+
+    _mirror_tmp=$(mktemp "${_mirror_output}.dufs.XXXXXX") || return 1
+    trap 'rm -f -- "$_mirror_tmp"' 0
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    _mirror_unreachable=false
+    while [ "$_mirror_attempts" -gt 0 ] && [ "$#" -gt 0 ]; do
+        # Each candidate gets one attempt before any transient failures are retried.
+        for _mirror_candidate do
+            shift
+            case "$_mirror_candidate" in
+                "${DUFS_MIRROR_BASE%/}/"*)
+                    [ "$_mirror_unreachable" = false ] || continue
+                    _mirror_primary=true
+                    _mirror_connect=${DUFS_MIRROR_CONNECT_TIMEOUT:-3}
+                    _mirror_idle=${DUFS_MIRROR_IDLE_TIMEOUT:-10}
+                    ;;
+                *)
+                    _mirror_primary=false
+                    _mirror_connect=${DUFS_FALLBACK_CONNECT_TIMEOUT:-8}
+                    _mirror_idle=${DUFS_FALLBACK_IDLE_TIMEOUT:-20}
+                    ;;
+            esac
+
+            printf '[image-mirror] trying %s\n' "$_mirror_candidate" >&2
+            if _mirror_http=$(curl -fL --retry 0 --connect-timeout "$_mirror_connect" \
+                --speed-time "$_mirror_idle" --speed-limit 1024 \
+                --max-time "${DUFS_DOWNLOAD_MAX_TIME:-86400}" -w '%{http_code}' \
+                -o "$_mirror_tmp" -- "$_mirror_candidate"); then
+                if [ -s "$_mirror_tmp" ] &&
+                    ! LC_ALL=C head -c 512 "$_mirror_tmp" | LC_ALL=C grep -aEiq '<!doctype[[:space:]]+html|<html([[:space:]>]|$)'; then
+                    mv -f -- "$_mirror_tmp" "$_mirror_output"
+                    return $?
+                fi
+                printf '[image-mirror] empty or HTML response from %s\n' "$_mirror_candidate" >&2
+            else
+                _mirror_rc=$?
+                if [ "$_mirror_primary" = true ]; then
+                    case "$_mirror_rc" in
+                        5|6|7|28|35|60) _mirror_unreachable=true ;;
+                    esac
+                else
+                    case "$_mirror_rc:$_mirror_http" in
+                        5:*|6:*|7:*|18:*|28:*|35:*|52:*|55:*|56:*|22:408|22:429|22:5??)
+                            set -- "$@" "$_mirror_candidate"
+                            ;;
+                    esac
+                fi
+            fi
+            rm -f -- "$_mirror_tmp"
+        done
+        _mirror_attempts=$((_mirror_attempts - 1))
+        if [ "$_mirror_attempts" -gt 0 ] && [ "$#" -gt 0 ]; then
+            sleep "$_mirror_delay"
+            _mirror_delay=$((_mirror_delay * 2))
         fi
-        rm -f "$_mirror_tmp"
     done
     printf '[image-mirror] all candidates failed for %s\n' "$_mirror_output" >&2
     return 1
@@ -429,10 +479,19 @@ check_cdn() {
     return 1
 }
 
-# 检查 URL 是否可访问（HEAD 请求）
+# 检查最终镜像地址，Release 跳转后的错误也应触发换源。
 _url_accessible() {
-    local url="$1"
-    curl -sfI --max-time 12 --retry 1 "$url" >/dev/null 2>&1
+    local url="$1" connect=8 budget=12 response
+    case "$url" in
+        "${DUFS_MIRROR_BASE%/}/"*) connect=${DUFS_MIRROR_CONNECT_TIMEOUT:-3}; budget=5 ;;
+    esac
+    response=$(curl -fsSIL --retry 0 --connect-timeout "$connect" --max-time "$budget" \
+        -o /dev/null -w '%{http_code} %{content_type}' -- "$url" 2>/dev/null) || return $?
+    case "$response" in
+        *[Tt][Ee][Xx][Tt]/[Hh][Tt][Mm][Ll]*) return 22 ;;
+        2??" "*) return 0 ;;
+        *) return 22 ;;
+    esac
 }
 
 # ===== 获取 oneclickvirt 组织镜像版本标识映射 =====
@@ -626,11 +685,24 @@ get_image_url() {
         )
     done
     IMAGE_CANDIDATE_INDEX=0
+    IMAGE_MIRROR_UNREACHABLE=false
+    local probe_rc
     for candidate in "${IMAGE_URL_CANDIDATES[@]}"; do
+        if [[ "$IMAGE_MIRROR_UNREACHABLE" == true && "$candidate" == "${DUFS_MIRROR_BASE%/}/"* ]]; then
+            IMAGE_CANDIDATE_INDEX=$((IMAGE_CANDIDATE_INDEX + 1))
+            continue
+        fi
         if _url_accessible "$candidate"; then
             IMAGE_URL="$candidate"
             _info "镜像地址：$IMAGE_URL"
             return 0
+        else
+            probe_rc=$?
+            if [[ "$candidate" == "${DUFS_MIRROR_BASE%/}/"* ]]; then
+                case "$probe_rc" in
+                    5|6|7|28|35|60) IMAGE_MIRROR_UNREACHABLE=true ;;
+                esac
+            fi
         fi
         IMAGE_CANDIDATE_INDEX=$((IMAGE_CANDIDATE_INDEX + 1))
     done
@@ -864,6 +936,13 @@ cleanup_failed_vm_resources() {
 # Retry only the unfinished import volume; keep the VM configuration and secret.
 next_image_import_source() {
     local next=$((${IMAGE_CANDIDATE_INDEX:-0} + 1))
+    while [ "$next" -lt "${#IMAGE_URL_CANDIDATES[@]}" ]; do
+        if [[ "${IMAGE_MIRROR_UNREACHABLE:-false}" != true ||
+              "${IMAGE_URL_CANDIDATES[$next]}" != "${DUFS_MIRROR_BASE%/}/"* ]]; then
+            break
+        fi
+        next=$((next + 1))
+    done
     [ "$next" -lt "${#IMAGE_URL_CANDIDATES[@]}" ] || return 1
     kubectl delete datavolume "${VM_NAME}-dv" -n "$NS" --wait=true --timeout=120s || return 1
     kubectl delete pvc "${VM_NAME}-dv" -n "$NS" --ignore-not-found --wait=true --timeout=120s || return 1
@@ -918,14 +997,30 @@ wait_for_datavolume() {
             echo -n "."
             stagnant=$((stagnant + 5))
         fi
-        case "$IMAGE_URL" in
-            "${DUFS_MIRROR_BASE%/}/"*)
-                if [ "$stagnant" -ge "${DUFS_IMPORT_PRIMARY_IDLE_TIMEOUT:-120}" ] && next_image_import_source; then
-                    elapsed=0; stagnant=0; last_progress=""
-                    continue
-                fi
-                ;;
-        esac
+        # Scheduling and PVC binding have their own overall timeout. Only
+        # an active importer can be stalled on its HTTP source.
+        if [ "$phase" = "ImportInProgress" ]; then
+            case "$IMAGE_URL" in
+                "${DUFS_MIRROR_BASE%/}/"*)
+                    if [ "$stagnant" -ge "${DUFS_IMPORT_PRIMARY_IDLE_TIMEOUT:-30}" ]; then
+                        IMAGE_MIRROR_UNREACHABLE=true
+                        if next_image_import_source; then
+                            elapsed=0; stagnant=0; last_progress=""
+                            continue
+                        fi
+                    fi
+                    ;;
+                *)
+                    if [[ "$progress" == [0-9]*% ]] &&
+                        [ "$stagnant" -ge "${IMAGE_IMPORT_FALLBACK_IDLE_TIMEOUT:-90}" ] && next_image_import_source; then
+                        elapsed=0; stagnant=0; last_progress=""
+                        continue
+                    fi
+                    ;;
+            esac
+        else
+            stagnant=0
+        fi
 
         sleep 5
         elapsed=$((elapsed + 5))
@@ -986,10 +1081,6 @@ wait_for_vmi() {
         elapsed=$((elapsed + 3))
         if [ "$elapsed" -ge "$timeout" ]; then
             echo ""
-            if next_image_import_source; then
-                elapsed=0; stagnant=0; last_progress=""
-                continue
-            fi
             cleanup_failed_vm_resources
             _error "虚拟机启动超时（${timeout}秒）\n尝试：kubectl describe vmi $VM_NAME -n $NS"
         fi
